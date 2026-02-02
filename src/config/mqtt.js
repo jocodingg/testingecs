@@ -17,6 +17,11 @@ const topics = {
   status: process.env.TOPIC_STATUS,
   anemo: process.env.TOPIC_ANEMO,
   ecs: process.env.TOPIC_ECS,
+  // Batch topics
+  gasBatch: process.env.TOPIC_GAS_BATCH,
+  dhtBatch: process.env.TOPIC_DHT_BATCH,
+  anemoBatch: process.env.TOPIC_ANEMO_BATCH,
+  ecsBatch: process.env.TOPIC_ECS_BATCH,
 };
 
 module.exports = { mqttConfig, topics };

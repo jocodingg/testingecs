@@ -5,6 +5,8 @@ const TestDHT = require('../models/testdht');
 const TestLog = require('../models/testlog');
 const TestAnemo = require('../models/testanemo');
 const TestECS = require('../models/testecs');
+const csv = require('csv-parser');
+const { Readable } = require('stream');
 
 class MQTTService {
   constructor() {
@@ -58,7 +60,12 @@ class MQTTService {
       topics.dht, 
       topics.status,
       topics.anemo,
-      topics.ecs
+      topics.ecs,
+      // Batch topics
+      topics.gasBatch,
+      topics.dhtBatch,
+      topics.anemoBatch,
+      topics.ecsBatch
     ];
 
     topicsToSubscribe.forEach((topic) => {
@@ -75,8 +82,14 @@ class MQTTService {
   async handleMessage(topic, message) {
     try {
       const payload = message.toString();
-      console.log(`\n[MQTT] Message received on ${topic}`);
-      console.log(`[MQTT] Payload: ${payload}`);
+      
+      // Don't log payload for batch data (too large)
+      if (topic.includes('/batch')) {
+        console.log(`\n[MQTT] Batch message received on ${topic}`);
+      } else {
+        console.log(`\n[MQTT] Message received on ${topic}`);
+        console.log(`[MQTT] Payload: ${payload.substring(0, 200)}${payload.length > 200 ? '...' : ''}`);
+      }
 
       // Parse JSON
       let data;
@@ -84,7 +97,7 @@ class MQTTService {
         data = JSON.parse(payload);
       } catch (parseError) {
         console.error('[MQTT] ✗ Invalid JSON format:', parseError.message);
-        await TestLog.create(`Invalid JSON from ${topic}: ${payload}`);
+        await TestLog.create(`Invalid JSON from ${topic}: ${payload.substring(0, 100)}`);
         return;
       }
 
@@ -100,12 +113,24 @@ class MQTTService {
       } else if (topic === topics.ecs) {
         await this.handleECSData(data);
       }
+      // Batch topics - OPTIMIZED
+      else if (topic === topics.gasBatch) {
+        await this.handleBatchDataOptimized(data, 'gas');
+      } else if (topic === topics.dhtBatch) {
+        await this.handleBatchDataOptimized(data, 'dht');
+      } else if (topic === topics.anemoBatch) {
+        await this.handleBatchDataOptimized(data, 'anemo');
+      } else if (topic === topics.ecsBatch) {
+        await this.handleBatchDataOptimized(data, 'ecs');
+      }
 
     } catch (error) {
       console.error('[MQTT] ✗ Error handling message:', error.message);
+      console.error(error.stack);
     }
   }
 
+  // ========== SINGLE DATA HANDLERS ==========
   async handleGasData(data) {
     try {
       const result = await TestGas.create(data);
@@ -159,6 +184,171 @@ class MQTTService {
     } catch (error) {
       console.error('[DATABASE] ✗ Failed to save status log:', error.message);
     }
+  }
+
+  // ========== OPTIMIZED BATCH DATA HANDLER (CSV) ==========
+  async handleBatchDataOptimized(data, dataType) {
+    const startTime = Date.now();
+    
+    try {
+      // Validate batch data structure
+      if (data.type !== 'csv_batch') {
+        console.error('[BATCH] ✗ Invalid batch data type');
+        return;
+      }
+
+      const csvData = data.csv_data;
+      const recordCount = data.record_count;
+      const timestamp = data.timestamp;
+
+      console.log(`[BATCH] Processing ${dataType} batch data`);
+      console.log(`[BATCH] Expected records: ${recordCount}`);
+      console.log(`[BATCH] Batch timestamp: ${timestamp}`);
+
+      // Parse CSV
+      const records = await this.parseCSV(csvData);
+      console.log(`[BATCH] Parsed ${records.length} records from CSV`);
+
+      if (records.length === 0) {
+        console.log('[BATCH] ✗ No records to process');
+        return;
+      }
+
+      let result;
+      let savedCount = 0;
+
+      // Process based on data type with OPTIMIZED batch insert
+      if (dataType === 'gas') {
+        // Use batch insert if available, otherwise fallback to Promise.all
+        if (TestGas.createBatch) {
+          result = await TestGas.createBatch(records);
+          savedCount = result.length;
+        } else {
+          result = await Promise.allSettled(records.map(r => TestGas.create(r)));
+          savedCount = result.filter(r => r.status === 'fulfilled').length;
+        }
+      } 
+      else if (dataType === 'dht') {
+        // DHT batch insert
+        if (TestDHT.createBatch) {
+          result = await TestDHT.createBatch(records);
+          savedCount = result.length;
+        } else {
+          result = await Promise.allSettled(records.map(r => TestDHT.create(r)));
+          savedCount = result.filter(r => r.status === 'fulfilled').length;
+        }
+      } 
+      else if (dataType === 'anemo') {
+        // Format records for anemo
+        const anemoRecords = records.map(record => ({
+          timestamp: record.timestamp,
+          anemometer: {
+            selatan: record.selatan,
+            timur: record.timur,
+            utara: record.utara,
+            barat: record.barat,
+            bawah: record.bawah,
+            atas: record.atas
+          }
+        }));
+        
+        if (TestAnemo.createBatch) {
+          result = await TestAnemo.createBatch(anemoRecords);
+          savedCount = result.length;
+        } else {
+          result = await Promise.allSettled(anemoRecords.map(r => TestAnemo.create(r)));
+          savedCount = result.filter(r => r.status === 'fulfilled').length;
+        }
+      } 
+      else if (dataType === 'ecs') {
+        // Format records for ECS
+        const ecsRecords = records.map(record => ({
+          timestamp: record.timestamp,
+          gas: {
+            co2: record.co2,
+            ch4: record.ch4,
+            H2OSHT31: record.H2OSHT31,
+            sht31Humi: record.sht31Humi,
+            sht31Temp: record.sht31Temp,
+            bmp388Pressure: record.bmp388Pressure,
+            bmp388Temp: record.bmp388Temp,
+            bmp388ApprxAltitude: record.bmp388ApprxAltitude
+          },
+          anemometer: {
+            selatan: record.selatan,
+            timur: record.timur,
+            utara: record.utara,
+            barat: record.barat,
+            bawah: record.bawah,
+            atas: record.atas
+          }
+        }));
+        
+        if (TestECS.createBatch) {
+          result = await TestECS.createBatch(ecsRecords);
+          savedCount = result.length;
+        } else {
+          result = await Promise.allSettled(ecsRecords.map(r => TestECS.create(r)));
+          savedCount = result.filter(r => r.status === 'fulfilled').length;
+        }
+      }
+
+      const processingTime = ((Date.now() - startTime) / 1000).toFixed(2);
+      const recordsPerSecond = (savedCount / (processingTime || 1)).toFixed(2);
+
+      console.log(`[BATCH] ✓ Batch processing complete for ${dataType}`);
+      console.log(`[BATCH]   Saved: ${savedCount}/${recordCount} records`);
+      console.log(`[BATCH]   Time: ${processingTime}s (${recordsPerSecond} records/s)`);
+
+      // Log batch processing result
+      await TestLog.create(
+        `Batch ${dataType}: ${savedCount}/${recordCount} records saved in ${processingTime}s at ${timestamp}`
+      );
+
+    } catch (error) {
+      const processingTime = ((Date.now() - startTime) / 1000).toFixed(2);
+      console.error(`[BATCH] ✗ Error processing batch ${dataType}:`, error.message);
+      console.error(error.stack);
+      await TestLog.create(
+        `Batch ${dataType} FAILED after ${processingTime}s: ${error.message}`
+      );
+    }
+  }
+
+  // ========== CSV PARSER ==========
+  parseCSV(csvString) {
+    return new Promise((resolve, reject) => {
+      const records = [];
+      const stream = Readable.from([csvString]);
+
+      stream
+        .pipe(csv())
+        .on('data', (row) => {
+          // Convert string values to appropriate types
+          const processedRow = {};
+          for (const [key, value] of Object.entries(row)) {
+            // Handle null/empty values
+            if (value === '' || value === 'null' || value === 'None') {
+              processedRow[key] = null;
+            }
+            // Convert numbers
+            else if (!isNaN(value) && value !== '') {
+              processedRow[key] = parseFloat(value);
+            }
+            // Keep as string
+            else {
+              processedRow[key] = value;
+            }
+          }
+          records.push(processedRow);
+        })
+        .on('end', () => {
+          resolve(records);
+        })
+        .on('error', (error) => {
+          reject(error);
+        });
+    });
   }
 
   disconnect() {

@@ -15,7 +15,6 @@ class TestAnemo {
       RETURNING *;
     `;
 
-    // Ambil data dari nested object anemometer
     const anemometer = data.anemometer || {};
     
     const values = [
@@ -35,6 +34,69 @@ class TestAnemo {
       console.error('[MODEL-TESTANEMO] Error inserting data:', error.message);
       throw error;
     }
+  }
+
+  // ========== BATCH INSERT ==========
+  static async createBatch(dataArray) {
+    if (!dataArray || dataArray.length === 0) {
+      return [];
+    }
+
+    const batchSize = 500;
+    const batches = [];
+    
+    for (let i = 0; i < dataArray.length; i += batchSize) {
+      batches.push(dataArray.slice(i, i + batchSize));
+    }
+
+    const allResults = [];
+
+    for (const batch of batches) {
+      const valuesClauses = [];
+      const values = [];
+      let paramCounter = 1;
+
+      batch.forEach((data) => {
+        const anemometer = data.anemometer || {};
+        
+        const rowValues = [
+          data.timestamp || new Date(),
+          anemometer.selatan,
+          anemometer.timur,
+          anemometer.utara,
+          anemometer.barat,
+          anemometer.bawah,
+          anemometer.atas,
+        ];
+
+        const placeholders = rowValues.map(() => `$${paramCounter++}`).join(', ');
+        valuesClauses.push(`(${placeholders})`);
+        values.push(...rowValues);
+      });
+
+      const query = `
+        INSERT INTO testanemo (
+          timestamp,
+          selatan,
+          timur,
+          utara,
+          barat,
+          bawah,
+          atas
+        ) VALUES ${valuesClauses.join(', ')}
+        RETURNING *;
+      `;
+
+      try {
+        const result = await pool.query(query, values);
+        allResults.push(...result.rows);
+      } catch (error) {
+        console.error('[MODEL-TESTANEMO] Error batch inserting data:', error.message);
+        throw error;
+      }
+    }
+
+    return allResults;
   }
 
   static async getLatest(limit = 10) {
